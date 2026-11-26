@@ -241,6 +241,243 @@ final class PayloadTests: XCTestCase {
     XCTAssertEqual(context.bytes, bytes)
   }
 
+  // MARK: - IEEE 1722.1-2021 and 2013/2016 descriptor lengths
+
+  /// A STREAM_OUTPUT as a Milan entity serves it: 138 octets of fixed fields (154 with two
+  /// formats), or the 2013/2016 form of 132 without the redundancy and timing fields.
+  private func streamOutputDescriptor(ieee2021: Bool, formats: [UInt64]) -> [UInt8] {
+    var body = fixedString("AVB out 1") + be16(0xFFFF) + be16(0) // name, localized, clock domain
+    body += be16(StreamFlags.classA.rawValue) + be64(formats[0])
+    body += be16(ieee2021 ? 138 : 132) + be16(UInt16(formats.count))
+    body += [UInt8](repeating: 0, count: 40) // backup talkers and backedup talker
+    body += be16(0) + be32(2_000_000) // avb_interface_index, buffer_length
+    if ieee2021 {
+      body += be16(0) + be16(0) + be16(0) // redundant_offset 0 with no redundant streams, timing
+    }
+    return be16(DescriptorType.streamOutput.rawValue) + be16(1) + body + formats.flatMap(be64)
+  }
+
+  func testStreamDescriptorIeee2021WithNoRedundantStreams() throws {
+    let formats: [UInt64] = [0x0205_0220_0040_6000, 0x0205_0218_0080_6000]
+    for ieee2021 in [true, false] {
+      let bytes = streamOutputDescriptor(ieee2021: ieee2021, formats: formats)
+      XCTAssertEqual(bytes.count, ieee2021 ? 154 : 148)
+      guard case let (_, 1, .streamOutput(stream)) = try readDescriptorResponse(bytes) else {
+        return XCTFail("expected STREAM_OUTPUT 1")
+      }
+      XCTAssertEqual(stream.objectName, "AVB out 1")
+      XCTAssertEqual(stream.streamFlags, .classA)
+      XCTAssertEqual(stream.currentFormat.format, formats[0])
+      XCTAssertEqual(stream.formats.map(\.format), formats)
+      XCTAssertEqual(stream.bufferLength, 2_000_000)
+      XCTAssertTrue(stream.redundantStreams.isEmpty)
+      XCTAssertEqual(stream.timing, ieee2021 ? 0 : nil)
+
+      // what is written back reads back the same
+      var context = SerializationContext()
+      try Descriptor.streamOutput(stream).serialize(descriptorIndex: 1, into: &context)
+      guard case let (_, _, .streamOutput(reread)) = try readDescriptorResponse(context.bytes)
+      else { return XCTFail("expected STREAM_OUTPUT") }
+      XCTAssertEqual(reread, stream)
+    }
+  }
+
+  // a STREAM_INPUT of 298 octets: 138 fixed and 20 formats, as the bench entity serves
+  func testStreamInputDescriptorOf298Octets() throws {
+    let formats = (0..<20).map { 0x0205_0218_0000_6000 | (UInt64($0) << 12) }
+    var bytes = streamOutputDescriptor(ieee2021: true, formats: formats)
+    bytes[1] = UInt8(DescriptorType.streamInput.rawValue)
+    XCTAssertEqual(bytes.count, 298)
+    guard case let (_, _, .streamInput(stream)) = try readDescriptorResponse(bytes) else {
+      return XCTFail("expected STREAM_INPUT")
+    }
+    XCTAssertEqual(stream.formats.map(\.format), formats)
+  }
+
+  private func avbInterfaceDescriptor(trailer: [UInt8]) -> [UInt8] {
+    let flags = AvbInterfaceFlags([.gptpSupported, .srpSupported]).rawValue
+    var body = fixedString("ens5f3np3") + be16(0xFFFF) + [0x02, 0, 0, 0, 0, 0x02] + be16(flags)
+    body += be64(0x0200_00FF_FE00_0002) + [128, 248] + be16(0x436A) // clock_identity, p1, class
+    body += [0xFE, 248, 0, 0xFD, 0, 0] + be16(1) // accuracy, p2, domain, intervals, port_number
+    return be16(DescriptorType.avbInterface.rawValue) + be16(0) + body + trailer
+  }
+
+  func testAvbInterfaceDescriptorLengths() throws {
+    // 2013/2016: 98 octets; 2021: 102 with number_of_controls and base_control; anything
+    // following those (a later revision's additions) is ignored
+    for (trailer, length, controls) in [
+      ([UInt8](), 98, nil),
+      (be16(2) + be16(5), 102, (UInt16(2), UInt16(5))),
+      (be16(2) + be16(5) + [0xAA, 0xBB, 0xCC, 0xDD], 106, (UInt16(2), UInt16(5))),
+    ] as [([UInt8], Int, (UInt16, UInt16)?)] {
+      let bytes = avbInterfaceDescriptor(trailer: trailer)
+      XCTAssertEqual(bytes.count, length)
+      guard case let (_, _, .avbInterface(interface)) = try readDescriptorResponse(bytes) else {
+        return XCTFail("expected AVB_INTERFACE")
+      }
+      XCTAssertEqual(interface.objectName, "ens5f3np3")
+      XCTAssertEqual(interface.clockIdentity.rawValue, 0x0200_00FF_FE00_0002)
+      XCTAssertEqual(interface.priority1, 128)
+      XCTAssertEqual(interface.logSyncInterval, 0xFD)
+      XCTAssertEqual(interface.portNumber, 1)
+      XCTAssertEqual(interface.numberOfControls, controls?.0)
+      XCTAssertEqual(interface.baseControl, controls?.1)
+    }
+  }
+
+  func testAudioClusterDescriptorLengths() throws {
+    var body = fixedString("Out 1") + be16(0xFFFF) + be16(0) + be16(0) + be16(0) // signal
+    body += be32(1000) + be32(2000) + be16(8) + [0x40] // latencies, channel_count, MBLA
+    // 2013/2016: 87 octets; 2021: 90 with aes3_data_type_reference and aes3_data_type
+    for ieee2021 in [false, true] {
+      let bytes = be16(DescriptorType.audioCluster.rawValue) + be16(4) + body +
+        (ieee2021 ? [1] + be16(0x0203) : [])
+      XCTAssertEqual(bytes.count, ieee2021 ? 90 : 87)
+      guard case let (_, 4, .audioCluster(cluster)) = try readDescriptorResponse(bytes) else {
+        return XCTFail("expected AUDIO_CLUSTER 4")
+      }
+      XCTAssertEqual(cluster.objectName, "Out 1")
+      XCTAssertEqual(cluster.pathLatency, 1000)
+      XCTAssertEqual(cluster.blockLatency, 2000)
+      XCTAssertEqual(cluster.channelCount, 8)
+      XCTAssertEqual(cluster.format.rawValue, 0x40)
+      XCTAssertEqual(cluster.aes3DataTypeReference, ieee2021 ? 1 : nil)
+      XCTAssertEqual(cluster.aes3DataType, ieee2021 ? 0x0203 : nil)
+
+      var context = SerializationContext()
+      try Descriptor.audioCluster(cluster).serialize(descriptorIndex: 4, into: &context)
+      XCTAssertEqual(context.bytes, bytes)
+    }
+  }
+
+  func testControlBlockDescriptorLengths() throws {
+    let body = fixedString("Block") + be16(0xFFFF) + be16(3) + be16(10) + be16(12)
+    // 2013: 76 octets; 2021: 82 with signal_type, signal_index and signal_output
+    for ieee2021 in [false, true] {
+      let signal = be16(DescriptorType.audioCluster.rawValue) + be16(2) + be16(1)
+      let bytes = be16(DescriptorType.controlBlock.rawValue) + be16(0) + body +
+        (ieee2021 ? signal : [])
+      XCTAssertEqual(bytes.count, ieee2021 ? 82 : 76)
+      guard case let (_, _, .controlBlock(block)) = try readDescriptorResponse(bytes) else {
+        return XCTFail("expected CONTROL_BLOCK")
+      }
+      XCTAssertEqual(block.objectName, "Block")
+      XCTAssertEqual(block.numberOfControls, 3)
+      XCTAssertEqual(block.baseControl, 10)
+      XCTAssertEqual(block.finalControlIndex, 12)
+      XCTAssertEqual(block.signalType, ieee2021 ? .audioCluster : nil)
+      XCTAssertEqual(block.signalIndex, ieee2021 ? 2 : nil)
+      XCTAssertEqual(block.signalOutput, ieee2021 ? 1 : nil)
+
+      var context = SerializationContext()
+      try Descriptor.controlBlock(block).serialize(descriptorIndex: 0, into: &context)
+      XCTAssertEqual(context.bytes, bytes)
+    }
+  }
+
+  func testSignalTranscoderDescriptorLengths() throws {
+    // 2013: values at 92; 2021: transcoder_type at 92 and values at 100
+    for ieee2021 in [false, true] {
+      var bytes = be16(DescriptorType.signalTranscoder.rawValue) + be16(0) + fixedString("SRC")
+      bytes += be16(0xFFFF) + be32(10) + be32(20) + be16(0) + be16(0x0001) // LINEAR_UINT8
+      bytes += be16(ieee2021 ? 100 : 92) + be16(1) // values_offset, number_of_values
+      bytes += be16(DescriptorType.audioCluster.rawValue) + be16(0) + be16(0)
+      if ieee2021 {
+        bytes += be64(0x90E0_F000_0000_00AA)
+      }
+      // min, max, step, default, current, unit, string
+      bytes += [0, 255, 1, 0, 0] + be16(0) + be16(0xFFFF)
+      XCTAssertEqual(bytes.count, ieee2021 ? 109 : 101)
+      guard case let (_, _, .signalTranscoder(transcoder)) = try readDescriptorResponse(bytes)
+      else { return XCTFail("expected SIGNAL_TRANSCODER") }
+      XCTAssertEqual(transcoder.objectName, "SRC")
+      XCTAssertEqual(transcoder.blockLatency, 10)
+      XCTAssertEqual(transcoder.numberOfValues, 1)
+      XCTAssertEqual(transcoder.signalType, .audioCluster)
+      XCTAssertEqual(transcoder.transcoderType?.rawValue, ieee2021 ? 0x90E0_F000_0000_00AA : nil)
+      XCTAssertEqual(transcoder.valuesData, [0, 255, 1, 0, 0] + be16(0) + be16(0xFFFF))
+
+      var context = SerializationContext()
+      try Descriptor.signalTranscoder(transcoder).serialize(descriptorIndex: 0, into: &context)
+      XCTAssertEqual(context.bytes, bytes)
+    }
+  }
+
+  // CLOCK_DOMAIN (0x0024), 80 octets from the bench entity: 76 fixed and two clock sources
+  func testClockDomainDescriptor() throws {
+    let bytes = be16(DescriptorType.clockDomain.rawValue) + be16(0) + fixedString("Domain") +
+      be16(0xFFFF) + be16(1) + be16(76) + be16(2) + be16(0) + be16(1)
+    XCTAssertEqual(bytes.count, 80)
+    guard case let (_, _, .clockDomain(domain)) = try readDescriptorResponse(bytes) else {
+      return XCTFail("expected CLOCK_DOMAIN")
+    }
+    XCTAssertEqual(domain.clockSourceIndex, 1)
+    XCTAssertEqual(domain.clockSources, [0, 1])
+  }
+
+  // TIMING (IEEE 1722.1-2021 Clause 7.2.34): 76 octets and its PTP instances
+  func testTimingDescriptor() throws {
+    let header = be16(DescriptorType.timing.rawValue) + be16(0) + fixedString("gPTP") +
+      be16(0xFFFF) + be16(TimingAlgorithm.single.rawValue)
+    let bytes = header + be16(76) + be16(2) + be16(0) + be16(1)
+    XCTAssertEqual(bytes.count, 80)
+    guard case let (_, _, .timing(timing)) = try readDescriptorResponse(bytes) else {
+      return XCTFail("expected TIMING")
+    }
+    XCTAssertEqual(timing.objectName, "gPTP")
+    XCTAssertEqual(timing.algorithm, .single)
+    XCTAssertEqual(timing.ptpInstances, [0, 1])
+
+    // no instances, and an offset of 0 for the empty list
+    let empty = header + be16(0) + be16(0)
+    guard case let (_, _, .timing(emptyTiming)) = try readDescriptorResponse(empty) else {
+      return XCTFail("expected TIMING")
+    }
+    XCTAssertEqual(emptyTiming.ptpInstances, [])
+  }
+
+  // PTP_INSTANCE (Clause 7.2.35, 90 octets) and PTP_PORT (Clause 7.2.36, 86 octets)
+  func testPtpInstanceAndPortDescriptors() throws {
+    let instanceBytes = be16(DescriptorType.ptpInstance.rawValue) + be16(0) +
+      fixedString("gPTP") + be16(0xFFFF) + be64(0x0200_00FF_FE00_0002) + be32(0) +
+      be16(0) + be16(0) + be16(1) + be16(0)
+    XCTAssertEqual(instanceBytes.count, 90)
+    guard case let (_, _, .ptpInstance(instance)) = try readDescriptorResponse(instanceBytes) else {
+      return XCTFail("expected PTP_INSTANCE")
+    }
+    XCTAssertEqual(instance.clockIdentity.rawValue, 0x0200_00FF_FE00_0002)
+    XCTAssertEqual(instance.numberOfPtpPorts, 1)
+    XCTAssertEqual(instance.basePtpPort, 0)
+
+    let portBytes = be16(DescriptorType.ptpPort.rawValue) + be16(0) + fixedString("Port 1") +
+      be16(0xFFFF) + be16(1) + be16(0) + be32(0) + be16(0) +
+      [0x00, 0x80, 0xC2, 0x00, 0x01, 0x00]
+    XCTAssertEqual(portBytes.count, 86)
+    guard case let (_, _, .ptpPort(port)) = try readDescriptorResponse(portBytes) else {
+      return XCTFail("expected PTP_PORT")
+    }
+    XCTAssertEqual(port.objectName, "Port 1")
+    XCTAssertEqual(port.portNumber, 1)
+    XCTAssertEqual(port.avbInterfaceIndex, 0)
+  }
+
+  // other empty lists whose offset an entity may leave 0
+  func testEmptyListsWithOffsetZero() throws {
+    let unit = be16(DescriptorType.audioUnit.rawValue) + be16(0) + fixedString("Audio") +
+      be16(0xFFFF) + [UInt8](repeating: 0, count: 2 * 33) + be32(48000) + be16(0) + be16(0)
+    XCTAssertEqual(unit.count, 144)
+    guard case let (_, _, .audioUnit(audioUnit)) = try readDescriptorResponse(unit) else {
+      return XCTFail("expected AUDIO_UNIT")
+    }
+    XCTAssertEqual(audioUnit.samplingRates, [])
+
+    let map = be16(DescriptorType.audioMap.rawValue) + be16(0) + be16(0) + be16(0)
+    guard case let (_, _, .audioMap(audioMap)) = try readDescriptorResponse(map) else {
+      return XCTFail("expected AUDIO_MAP")
+    }
+    XCTAssertEqual(audioMap.mappings, [])
+  }
+
   // MARK: - AEM payloads
 
   func testMilanGetStreamInfoResponse() throws {

@@ -401,13 +401,15 @@ public struct ConfigurationDescriptor: Sendable, Hashable, CustomStringConvertib
     localizedDescription = try LocalizedStringReference(parsing: &input)
     let descriptorCountsCount = try UInt16(parsingBigEndian: &input)
     let descriptorCountsOffset = try UInt16(parsingBigEndian: &input)
-    var counts = try input.seeking(toAbsoluteOffset: input.descriptorOffset(descriptorCountsOffset))
     // descriptor_type, count
-    try counts.requireRemaining(descriptorCountsCount, of: 2 * MemoryLayout<UInt16>.size)
+    let counts = try input.descriptorArray(
+      at: descriptorCountsOffset,
+      count: descriptorCountsCount,
+      length: 2 * MemoryLayout<UInt16>.size
+    ) { try (DescriptorType(parsing: &$0), UInt16(parsingBigEndian: &$0)) }
     descriptorCounts = [:]
-    for _ in 0..<descriptorCountsCount {
-      let descriptorType = try DescriptorType(parsing: &counts)
-      descriptorCounts[descriptorType] = try UInt16(parsingBigEndian: &counts)
+    for (descriptorType, count) in counts {
+      descriptorCounts[descriptorType] = count
     }
   }
 
@@ -535,11 +537,11 @@ public struct AudioUnitDescriptor: Sendable, Hashable, CustomStringConvertible {
     currentSamplingRate = try SamplingRate(parsing: &input)
     let samplingRatesOffset = try UInt16(parsingBigEndian: &input)
     let numberOfSamplingRates = try UInt16(parsingBigEndian: &input)
-    var rates = try input.seeking(toAbsoluteOffset: input.descriptorOffset(samplingRatesOffset))
-    try rates.requireRemaining(numberOfSamplingRates, of: MemoryLayout<UInt32>.size)
-    samplingRates = try (0..<numberOfSamplingRates).map { _ in
-      try SamplingRate(parsing: &rates)
-    }
+    samplingRates = try input.descriptorArray(
+      at: samplingRatesOffset,
+      count: numberOfSamplingRates,
+      length: MemoryLayout<UInt32>.size
+    ) { try SamplingRate(parsing: &$0) }
   }
 
   func serializeBody(into context: inout SerializationContext) throws {
@@ -640,16 +642,16 @@ public struct StreamDescriptor: Sendable, Hashable, CustomStringConvertible {
       let redundantOffset = try UInt16(parsingBigEndian: &input)
       let numberOfRedundantStreams = try UInt16(parsingBigEndian: &input)
       // as la_avdecc does, reject formats that run into the redundant streams following them
-      if redundantOffset >= formatsOffset,
+      if numberOfRedundantStreams != 0, redundantOffset >= formatsOffset,
          Int(numberOfFormats) * MemoryLayout<UInt64>.size > Int(redundantOffset - formatsOffset)
       {
         throw AvdeccCodecError.invalidOffset(Int(redundantOffset))
       }
-      var redundant = try input.seeking(toAbsoluteOffset: input.descriptorOffset(redundantOffset))
-      try redundant.requireRemaining(numberOfRedundantStreams, of: MemoryLayout<UInt16>.size)
-      redundantStreams = try (0..<numberOfRedundantStreams).map { _ in
-        try UInt16(parsingBigEndian: &redundant)
-      }
+      redundantStreams = try input.descriptorArray(
+        at: redundantOffset,
+        count: numberOfRedundantStreams,
+        length: MemoryLayout<UInt16>.size
+      ) { try UInt16(parsingBigEndian: &$0) }
       // IEEE 1722.1-2021 adds timing after the redundancy fields
       timing = Int(formatsOffset) - input.startPosition >= MemoryLayout<UInt16>.size
         ? try UInt16(parsingBigEndian: &input) : nil
@@ -658,11 +660,11 @@ public struct StreamDescriptor: Sendable, Hashable, CustomStringConvertible {
       timing = nil
     }
 
-    var formatsSpan = try input.seeking(toAbsoluteOffset: input.descriptorOffset(formatsOffset))
-    try formatsSpan.requireRemaining(numberOfFormats, of: MemoryLayout<UInt64>.size)
-    formats = try (0..<numberOfFormats).map { _ in
-      try StreamFormat(parsing: &formatsSpan)
-    }
+    formats = try input.descriptorArray(
+      at: formatsOffset,
+      count: numberOfFormats,
+      length: MemoryLayout<UInt64>.size
+    ) { try StreamFormat(parsing: &$0) }
   }
 
   func serializeBody(into context: inout SerializationContext) throws {
@@ -1221,11 +1223,11 @@ public struct AudioMapDescriptor: Sendable, Hashable, CustomStringConvertible {
     try input.requireRemaining(Self.bodyLength)
     let mappingsOffset = try UInt16(parsingBigEndian: &input)
     let numberOfMappings = try UInt16(parsingBigEndian: &input)
-    var mappingsSpan = try input.seeking(toAbsoluteOffset: input.descriptorOffset(mappingsOffset))
-    try mappingsSpan.requireRemaining(numberOfMappings, of: AudioMapping.length)
-    mappings = try (0..<numberOfMappings).map { _ in
-      try AudioMapping(parsing: &mappingsSpan)
-    }
+    mappings = try input.descriptorArray(
+      at: mappingsOffset,
+      count: numberOfMappings,
+      length: AudioMapping.length
+    ) { try AudioMapping(parsing: &$0) }
   }
 
   func serializeBody(into context: inout SerializationContext) throws {
@@ -1274,8 +1276,7 @@ public struct ControlDescriptor: Sendable, Hashable, CustomStringConvertible {
     signalType = try DescriptorType(parsing: &input)
     signalIndex = try UInt16(parsingBigEndian: &input)
     signalOutput = try UInt16(parsingBigEndian: &input)
-    var values = try input.seeking(toAbsoluteOffset: input.descriptorOffset(valuesOffset))
-    valuesData = [UInt8](parsingRemainingBytes: &values)
+    valuesData = try input.descriptorBytes(from: valuesOffset, count: numberOfValues)
   }
 
   func serializeBody(into context: inout SerializationContext) throws {
@@ -1318,11 +1319,11 @@ public struct ClockDomainDescriptor: Sendable, Hashable, CustomStringConvertible
     clockSourceIndex = try UInt16(parsingBigEndian: &input)
     let clockSourcesOffset = try UInt16(parsingBigEndian: &input)
     let numberOfClockSources = try UInt16(parsingBigEndian: &input)
-    var sources = try input.seeking(toAbsoluteOffset: input.descriptorOffset(clockSourcesOffset))
-    try sources.requireRemaining(numberOfClockSources, of: MemoryLayout<UInt16>.size)
-    clockSources = try (0..<numberOfClockSources).map { _ in
-      try UInt16(parsingBigEndian: &sources)
-    }
+    clockSources = try input.descriptorArray(
+      at: clockSourcesOffset,
+      count: numberOfClockSources,
+      length: MemoryLayout<UInt16>.size
+    ) { try UInt16(parsingBigEndian: &$0) }
   }
 
   func serializeBody(into context: inout SerializationContext) throws {
@@ -1359,11 +1360,11 @@ public struct TimingDescriptor: Sendable, Hashable, CustomStringConvertible {
     algorithm = try TimingAlgorithm(rawValue: UInt16(parsingBigEndian: &input))
     let ptpInstancesOffset = try UInt16(parsingBigEndian: &input)
     let numberOfPtpInstances = try UInt16(parsingBigEndian: &input)
-    var instances = try input.seeking(toAbsoluteOffset: input.descriptorOffset(ptpInstancesOffset))
-    try instances.requireRemaining(numberOfPtpInstances, of: MemoryLayout<UInt16>.size)
-    ptpInstances = try (0..<numberOfPtpInstances).map { _ in
-      try UInt16(parsingBigEndian: &instances)
-    }
+    ptpInstances = try input.descriptorArray(
+      at: ptpInstancesOffset,
+      count: numberOfPtpInstances,
+      length: MemoryLayout<UInt16>.size
+    ) { try UInt16(parsingBigEndian: &$0) }
   }
 
   func serializeBody(into context: inout SerializationContext) throws {
@@ -2228,7 +2229,7 @@ public struct MatrixDescriptor: Sendable, Hashable, CustomStringConvertible {
     numberOfValues = try UInt16(parsingBigEndian: &input)
     numberOfSources = try UInt16(parsingBigEndian: &input)
     baseSource = try UInt16(parsingBigEndian: &input)
-    valuesData = try input.descriptorBytes(from: valuesOffset)
+    valuesData = try input.descriptorBytes(from: valuesOffset, count: numberOfValues)
   }
 
   func serializeBody(into context: inout SerializationContext) throws {
@@ -2503,7 +2504,8 @@ public struct SignalMultiplexerDescriptor: Sendable, Hashable, CustomStringConve
 /// `valuesData`, from values_offset to the end of the descriptor, since their layout depends on
 /// `controlValueType`.
 public struct SignalTranscoderDescriptor: Sendable, Hashable, CustomStringConvertible {
-  static let bodyLength = 96
+  /// Up to signal_output; transcoder_type follows in IEEE 1722.1-2021 (Table 7-59).
+  static let bodyLength = 88
 
   public var objectName: String
   public var localizedDescription: LocalizedStringReference
@@ -2515,7 +2517,9 @@ public struct SignalTranscoderDescriptor: Sendable, Hashable, CustomStringConver
   public var signalType: DescriptorType
   public var signalIndex: UInt16
   public var signalOutput: UInt16
-  public var transcoderType: UniqueIdentifier
+  /// nil in an IEEE 1722.1-2013 descriptor, which ends at `signalOutput` before its values and
+  /// is written back as it was read.
+  public var transcoderType: UniqueIdentifier?
   public var valuesData: [UInt8]
 
   init(parsingBody input: inout ParserSpan) throws {
@@ -2531,8 +2535,11 @@ public struct SignalTranscoderDescriptor: Sendable, Hashable, CustomStringConver
     signalType = try DescriptorType(parsing: &input)
     signalIndex = try UInt16(parsingBigEndian: &input)
     signalOutput = try UInt16(parsingBigEndian: &input)
-    transcoderType = try UniqueIdentifier(parsing: &input)
-    valuesData = try input.descriptorBytes(from: valuesOffset)
+    // transcoder_type is present when the fixed fields run on past signal_output
+    let fixedEnd = numberOfValues == 0 ? input.endPosition : Int(valuesOffset)
+    transcoderType = fixedEnd - input.startPosition >= MemoryLayout<UInt64>.size
+      ? try UniqueIdentifier(parsing: &input) : nil
+    valuesData = try input.descriptorBytes(from: valuesOffset, count: numberOfValues)
   }
 
   func serializeBody(into context: inout SerializationContext) throws {
@@ -2542,32 +2549,41 @@ public struct SignalTranscoderDescriptor: Sendable, Hashable, CustomStringConver
     context.serialize(uint32: controlLatency)
     context.serialize(uint16: controlDomain)
     context.serialize(uint16: controlValueType.rawValue)
-    context.serialize(uint16: UInt16(_descriptorHeaderLength + Self.bodyLength))
+    let valuesOffset = _descriptorHeaderLength + Self.bodyLength +
+      (transcoderType == nil ? 0 : MemoryLayout<UInt64>.size)
+    context.serialize(uint16: UInt16(valuesOffset))
     context.serialize(uint16: numberOfValues)
     try context.serialize(signalType)
     context.serialize(uint16: signalIndex)
     context.serialize(uint16: signalOutput)
-    try context.serialize(transcoderType)
+    if let transcoderType {
+      try context.serialize(transcoderType)
+    }
     context.serialize(valuesData)
   }
 
   public var description: String {
-    "SignalTranscoderDescriptor(name: \"\(objectName)\", type: \(transcoderType))"
+    "SignalTranscoderDescriptor(name: \"\(objectName)\"" +
+      ", type: \(transcoderType.map { "\($0)" } ?? "none"))"
   }
 }
 
 /// CONTROL_BLOCK descriptor (IEEE 1722.1-2021 Table 7-62).
 public struct ControlBlockDescriptor: Sendable, Hashable, CustomStringConvertible {
-  static let bodyLength = 78
+  /// Up to final_control_index; signal_type, signal_index and signal_output follow in
+  /// IEEE 1722.1-2021.
+  static let bodyLength = 72
 
   public var objectName: String
   public var localizedDescription: LocalizedStringReference
   public var numberOfControls: UInt16
   public var baseControl: UInt16
   public var finalControlIndex: UInt16
-  public var signalType: DescriptorType
-  public var signalIndex: UInt16
-  public var signalOutput: UInt16
+  /// The block's signal source; nil in an IEEE 1722.1-2013 descriptor, which ends at
+  /// `finalControlIndex` and is written back as it was read.
+  public var signalType: DescriptorType?
+  public var signalIndex: UInt16?
+  public var signalOutput: UInt16?
 
   init(parsingBody input: inout ParserSpan) throws {
     try input.requireRemaining(Self.bodyLength)
@@ -2576,9 +2592,15 @@ public struct ControlBlockDescriptor: Sendable, Hashable, CustomStringConvertibl
     numberOfControls = try UInt16(parsingBigEndian: &input)
     baseControl = try UInt16(parsingBigEndian: &input)
     finalControlIndex = try UInt16(parsingBigEndian: &input)
-    signalType = try DescriptorType(parsing: &input)
-    signalIndex = try UInt16(parsingBigEndian: &input)
-    signalOutput = try UInt16(parsingBigEndian: &input)
+    if input.count >= SignalSource.length {
+      signalType = try DescriptorType(parsing: &input)
+      signalIndex = try UInt16(parsingBigEndian: &input)
+      signalOutput = try UInt16(parsingBigEndian: &input)
+    } else {
+      signalType = nil
+      signalIndex = nil
+      signalOutput = nil
+    }
   }
 
   func serializeBody(into context: inout SerializationContext) throws {
@@ -2587,9 +2609,10 @@ public struct ControlBlockDescriptor: Sendable, Hashable, CustomStringConvertibl
     context.serialize(uint16: numberOfControls)
     context.serialize(uint16: baseControl)
     context.serialize(uint16: finalControlIndex)
-    try context.serialize(signalType)
-    context.serialize(uint16: signalIndex)
-    context.serialize(uint16: signalOutput)
+    guard signalType != nil || signalIndex != nil || signalOutput != nil else { return }
+    try context.serialize(signalType ?? DescriptorType(rawValue: 0))
+    context.serialize(uint16: signalIndex ?? 0)
+    context.serialize(uint16: signalOutput ?? 0)
   }
 
   public var description: String {
@@ -2844,16 +2867,25 @@ extension ParserSpan {
     return Int(offset)
   }
 
-  /// The `count` elements of `length` octets at descriptor `offset`.
+  /// The `count` elements of `length` octets at descriptor `offset`. An empty list's offset is
+  /// not read, as entities may send 0 for it (a STREAM descriptor's redundant_offset, for one).
   func descriptorArray<Element>(
     at offset: UInt16,
     count: UInt16,
     length: Int,
     _ parse: (inout ParserSpan) throws -> Element
   ) throws -> [Element] {
+    guard count != 0 else { return [] }
     var elements = try seeking(toAbsoluteOffset: descriptorOffset(offset))
     try elements.requireRemaining(count, of: length)
     return try (0..<count).map { _ in try parse(&elements) }
+  }
+
+  /// The octets from descriptor `offset` to the end of the descriptor; none, and the offset not
+  /// read, when `count` says there are no values.
+  func descriptorBytes(from offset: UInt16, count: UInt16) throws -> [UInt8] {
+    guard count != 0 else { return [] }
+    return try descriptorBytes(from: offset)
   }
 
   /// The octets from descriptor `offset` to the end of the descriptor.

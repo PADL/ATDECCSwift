@@ -72,6 +72,9 @@ final class FakeEntity: Sendable {
     var identify = false
     var streaming = Set<String>()
     var advertisesIdentifyControl = false
+    /// STREAM and AVB_INTERFACE descriptors at their IEEE 1722.1-2021 lengths, as a Milan
+    /// entity serves them, rather than the 2013/2016 ones.
+    var ieee2021Lengths = false
     /// AEM command types received, in order.
     var commands = [AemCommandType]()
   }
@@ -300,7 +303,9 @@ final class FakeEntity: Sendable {
       return octets(
         header(.avbInterface, 0), fixedString("enp8s0"), be16(0xFFFF),
         (0..<6).map { entityMacAddress[$0] }, be16(flags),
-        be64(0x0200_00FF_FE00_0002), [248, 248], be16(0x436A), [0xFE, 248, 0, 0xFD, 0, 0], be16(1)
+        be64(0x0200_00FF_FE00_0002), [248, 248], be16(0x436A), [0xFE, 248, 0, 0xFD, 0, 0], be16(1),
+        // number_of_controls, base_control
+        state.withLock(\.ieee2021Lengths) ? be16(0) + be16(0) : []
       )
     case (.clockSource, 0):
       return octets(
@@ -341,8 +346,13 @@ final class FakeEntity: Sendable {
       }
     var body = fixedString(name) + be16(0xFFFF) + be16(0) + be16(flags.rawValue) +
       be64(current.format)
-    body += be16(132) + be16(UInt16(formats.count))
+    let ieee2021Lengths = state.withLock(\.ieee2021Lengths)
+    body += be16(ieee2021Lengths ? 138 : 132) + be16(UInt16(formats.count))
     body += [UInt8](repeating: 0, count: 40) + be16(0) + be32(2_000_000)
+    if ieee2021Lengths {
+      // no redundant streams: redundant_offset 0, number_of_redundant_streams 0, timing 0
+      body += be16(0) + be16(0) + be16(0)
+    }
     return header(type, index) + body + formats.flatMap { be64($0.format) }
   }
 

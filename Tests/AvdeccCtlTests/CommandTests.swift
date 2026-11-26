@@ -144,6 +144,23 @@ final class CommandTests: XCTestCase {
     XCTAssertFalse(out.contains("avb info"))
   }
 
+  // A Milan entity serves IEEE 1722.1-2021 lengths: STREAM descriptors with redundant_offset 0
+  // and no redundant streams, AVB_INTERFACE with number_of_controls and base_control.
+  func testDumpOfIeee2021Lengths() async throws {
+    entity.state.withLock { $0.ieee2021Lengths = true }
+    let (status, out, err) = try await run("dump \(id)")
+    XCTAssertEqual(status, 0, err)
+    for expected in [
+      "STREAM_INPUT 0 \"CRF in\"", "STREAM_INPUT 1 \"Audio in\"",
+      "    0x0205021800806000 (aaf,48k,int32/24,2ch,6spf)",
+      "STREAM_OUTPUT 0 \"Audio out\"", "buffer length ns: 2000000",
+      "AVB_INTERFACE 0 \"enp8s0\"", "log sync interval: -3",
+    ] {
+      XCTAssertTrue(out.contains(expected), "missing \(expected) in\n\(out)")
+    }
+    XCTAssertFalse(out.contains("error"), out)
+  }
+
   func testDumpJSON() async throws {
     let (status, out, _) = try await run("dump \(id) --json")
     XCTAssertEqual(status, 0)
