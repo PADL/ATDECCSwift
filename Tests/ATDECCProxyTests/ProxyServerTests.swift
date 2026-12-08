@@ -453,8 +453,7 @@ final class ProxyServerTests: XCTestCase {
     XCTAssertEqual(code, 1009)
   }
 
-  #if HTTPTunnel
-  /// FlyingFox's main branch, which the trait needs, bounds each frame to the largest message.
+  /// The server bounds each frame to the largest message.
   func testAnOversizedWebSocketFrameEndsTheConnection() async throws {
     let apc = try await TestApc(port: port)
     try await upgrade(apc)
@@ -464,7 +463,6 @@ final class ProxyServerTests: XCTestCase {
       _ = try await apc.readToEnd()
     } catch let error as Errno where error == .connectionReset {}
   }
-  #endif
 
   /// A connection the APS closes (C.5.2.2.4, for a subtype outside Table C.7) gives its slot
   /// back, though its client stays connected.
@@ -611,10 +609,31 @@ private final class ReleaseReportingPort: NetworkPort {
   }
 }
 
-final class StalledWebSocketTests: XCTestCase {
+final class StalledClientTests: XCTestCase {
   /// A WebSocket client that stops reading leaves FlyingFox blocked writing to it, holding the
   /// socket; once its output overflows, its slot and network port are still given back.
   func testAWebSocketClientThatStopsReadingGivesBackItsSlotAndPort() async throws {
+    try await assertAStalledClientGivesBackItsSlotAndPort(accepted: "HTTP/1.1 101 Switching Protocols\r\n") {
+      try await $0.openWebSocket(port: $1)
+    }
+  }
+
+  #if HTTPTunnel
+  /// The same over CONNECT, where the tunnel is blocked writing to it.
+  func testAConnectClientThatStopsReadingGivesBackItsSlotAndPort() async throws {
+    try await assertAStalledClientGivesBackItsSlotAndPort(accepted: "HTTP/1.1 200 OK\r\n") { apc, port in
+      try await apc.send(testConnectRequest(port: port))
+      return try await apc.readHead()
+    }
+  }
+  #endif
+
+  /// Opens a session with `open`, which answers the response head, then reads nothing while
+  /// the LAN floods it; its network port must be released and a second client accepted.
+  private func assertAStalledClientGivesBackItsSlotAndPort(
+    accepted prefix: String,
+    open: (TestApc, UInt16) async throws -> String
+  ) async throws {
     let network = VirtualNetwork()
     let entity = network.makePort(macAddress: entityMacAddress)
     let (released, releases) = AsyncStream<()>.makeStream()
@@ -633,8 +652,8 @@ final class StalledWebSocketTests: XCTestCase {
 
     // the smallest receive window, so that the server's writes back up soon
     let stalled = try await TestApc(port: port, receiveBufferSize: 1)
-    let head = try await stalled.openWebSocket(port: port)
-    XCTAssertTrue(head.hasPrefix("HTTP/1.1 101 Switching Protocols\r\n"), head)
+    let head = try await open(stalled, port)
+    XCTAssertTrue(head.hasPrefix(prefix), head)
     // from here on the client reads nothing, and stays connected
     let flood = startFlood(from: entity)
     defer { flood.cancel() }
@@ -652,8 +671,8 @@ final class StalledWebSocketTests: XCTestCase {
 
     // the slot is released in the same release of the session as the port
     let second = try await TestApc(port: port)
-    let accepted = try await second.openWebSocket(port: port)
-    XCTAssertTrue(accepted.hasPrefix("HTTP/1.1 101 Switching Protocols\r\n"), accepted)
+    let accepted = try await open(second, port)
+    XCTAssertTrue(accepted.hasPrefix(prefix), accepted)
     _ = stalled
   }
 }

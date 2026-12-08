@@ -148,19 +148,11 @@ public final class AtdeccProxyServer<Port: NetworkPort>: Sendable {
     self.transports = transports
     self.handler = handler
     self.logger = logger
-    #if HTTPTunnel
-    // FlyingFox's main branch, which the trait needs, bounds incoming WebSocket frames
     let config = HTTPServer.Configuration(
       address: sockaddr_in6.inet6(port: port),
       webSocketMaxFrameSize: AppWebSocketMaximumMessageLength,
       logger: AtdeccProxyHTTPLogging(logger: logger)
     )
-    #else
-    let config = HTTPServer.Configuration(
-      address: sockaddr_in6.inet6(port: port),
-      logger: AtdeccProxyHTTPLogging(logger: logger)
-    )
-    #endif
     server = HTTPServer(config: config, handler: AtdeccProxyTransportFilter(transports: transports, handler: handler))
   }
 
@@ -249,20 +241,16 @@ private struct AtdeccProxyTunnel<Port: NetworkPort>: HTTPTunnelHandler {
   let slot: AtdeccProxySlot
   let logger: Logger
 
-  func handleTunnel(bytes: some AsyncBufferedSequence<UInt8>, socket: AsyncSocket) async throws {
-    // shutting the socket down wakes a read or write waiting on it; every shutdown happens
-    // before this returns, while the descriptor is still the tunnel's
-    let descriptor = socket.socket.file.rawValue
-    connection.onAbort { _ = Glibc.shutdown(descriptor, Int32(SHUT_RDWR)) }
+  func handleTunnel(_ tunnel: HTTPTunnel) async throws {
     let writer = Task { [connection] in
       for await output in connection.output {
         guard case let .appdu(appdu) = output else { continue }
-        guard (try? await socket.write(Data(appdu.serialized()))) != nil else { break }
+        guard (try? await tunnel.write(Data(appdu.serialized()))) != nil else { break }
       }
     }
     let reader = Task { [connection, logger] in
       var decoder = AppduStreamDecoder()
-      var iterator = bytes.makeAsyncIterator()
+      var iterator = tunnel.bytes.makeAsyncIterator()
       do {
         while let buffer = try await iterator.nextBuffer(suggested: 4096) {
           for appdu in try decoder.decode(Array(buffer)) {
@@ -274,9 +262,15 @@ private struct AtdeccProxyTunnel<Port: NetworkPort>: HTTPTunnelHandler {
       }
       await connection.apcClosed(closeCode: nil)
     }
+    // cancelling wakes a read or write waiting on the socket, which FlyingFox closes on return
+    connection.onAbort {
+      writer.cancel()
+      reader.cancel()
+    }
     await connection.run()
     // closeTcpConnection() (Clause C.5.2.2.1)
-    _ = Glibc.shutdown(descriptor, Int32(SHUT_RDWR))
+    writer.cancel()
+    reader.cancel()
     await writer.value
     await reader.value
     _ = slot
