@@ -52,14 +52,15 @@ let package = Package(
   traits: [
     .trait(
       name: "HTTPTunnel",
-      description: "Serve the ATDECC proxy over HTTP CONNECT as well as WebSocket; needs FlyingFox's HTTPResponse(tunnel:) (swhitty/FlyingFox#254)"
+      description: "Serve the ATDECC proxy over HTTP CONNECT as well as WebSocket, with FlyingFox's HTTPResponse(tunnel:) (swhitty/FlyingFox#254)"
     ),
-    .default(enabledTraits: []),
+    .default(enabledTraits: ["HTTPTunnel"]),
   ],
   dependencies: [
     .package(url: "https://github.com/PADL/IEEE802Swift", from: "0.2.1"),
     .package(url: "https://github.com/PADL/IORingSwift", from: "2.3.1"),
-    .package(url: "https://github.com/swhitty/FlyingFox", from: "0.26.2"),
+    // until a FlyingFox release > 0.27.1 includes #254
+    .package(url: "https://github.com/swhitty/FlyingFox", branch: "main"),
     .package(url: "https://github.com/PADL/SocketAddress", from: "0.5.2"),
     .package(url: "https://github.com/apple/swift-system", from: "1.2.1"),
     .package(url: "https://github.com/apple/swift-binary-parsing", from: "0.0.2"),
