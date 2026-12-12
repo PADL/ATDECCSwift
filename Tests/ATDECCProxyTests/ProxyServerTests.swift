@@ -574,6 +574,102 @@ final class ProxyConnectionTests: XCTestCase {
     await run.value
     XCTAssertEqual(outputs, ["close 1000"])
   }
+
+  /// An APC's first command, sent as soon as its entity ID is assigned, is answered by an
+  /// entity that answers at once, though the port begins receiving only after it is asked to.
+  func testTheFirstCommandOfANewSessionIsAnswered() async throws {
+    let network = VirtualNetwork()
+    let entity = network.makePort(macAddress: entityMacAddress)
+    let command = makeAvtpdu(subtype: AvtpSubtype.aecp.rawValue, controlDataLength: 20)
+    var response = command
+    response[1] = 0x01 // AEM_RESPONSE
+    let answering = Task { [response] in
+      try await entity.receive { packet in
+        try? await entity.send(IEEE802Packet(
+          destMacAddress: packet.sourceMacAddress,
+          tci: nil,
+          sourceMacAddress: entityMacAddress,
+          etherType: AvtpEtherType,
+          payload: response
+        ))
+      }
+    }
+    defer { answering.cancel() }
+    let entityIDs = AtdeccProxyEntityIDs(linkMacAddress: linkMacAddress)
+    for session in 0..<20 {
+      let connection = AtdeccProxyConnection(
+        port: LateReceivingPort(network: network, receptionDelay: .milliseconds(20)),
+        entityIDs: entityIDs,
+        logger: Logger(label: "test")
+      )
+      let run = Task { await connection.run() }
+      // a lost response would be retried by the APC only after its 1 s timeout
+      let deadline = Task {
+        try await Task.sleep(for: .seconds(1))
+        await connection.apcClosed(closeCode: 1000)
+      }
+      let answer = await firstAnswer(on: connection, to: command)
+      deadline.cancel()
+      await connection.apcClosed(closeCode: 1000)
+      for await _ in connection.output {}
+      await run.value
+      XCTAssertEqual(answer, response, "session \(session)")
+    }
+  }
+
+  /// Reads LINK_UP, asks for an entity ID, then sends `command` as soon as it is assigned;
+  /// the AVTPDU of the first ATDECC_FROM_APS, nil if the connection ends first.
+  private func firstAnswer(on connection: AtdeccProxyConnection<LateReceivingPort>, to command: [UInt8]) async -> [UInt8]? {
+    for await output in connection.output {
+      guard case let .appdu(appdu) = output else { continue }
+      switch appdu.messageType {
+      case .linkUp:
+        connection.deliver(.entityIDRequest(apcMacAddress: apcMacAddress, entityID: UniqueIdentifier()))
+      case .entityIDResponse:
+        connection.deliver(.atdeccFromApc(destinationMacAddress: entityMacAddress, avtpdu: command))
+      case .atdeccFromAps:
+        return appdu.payload
+      default:
+        break
+      }
+    }
+    return nil
+  }
+}
+
+/// A port that, like an AF_PACKET socket opened as reception starts, receives nothing sent
+/// to it before its reception begins, `receptionDelay` after it is asked to.
+private final class LateReceivingPort: NetworkPort {
+  private let network: VirtualNetwork
+  private let sender: VirtualPort
+  private let receptionDelay: Duration
+
+  init(network: VirtualNetwork, receptionDelay: Duration) {
+    self.network = network
+    sender = network.makePort(macAddress: linkMacAddress)
+    self.receptionDelay = receptionDelay
+  }
+
+  deinit {
+    sender.close()
+  }
+
+  var macAddress: EUI48 { linkMacAddress }
+
+  func send(_ packet: IEEE802Packet) async throws {
+    try await sender.send(packet)
+  }
+
+  func receive(_ handler: (IEEE802Packet) async -> ()) async throws {
+    try await receive(onReady: {}, handler)
+  }
+
+  func receive(onReady: () async -> (), _ handler: (IEEE802Packet) async -> ()) async throws {
+    try await Task.sleep(for: receptionDelay)
+    let receiver = network.makePort(macAddress: linkMacAddress)
+    defer { receiver.close() }
+    try await receiver.receive(onReady: onReady, handler)
+  }
 }
 
 /// A port on a `VirtualNetwork` that leaves it, and reports so, when the connection that made it

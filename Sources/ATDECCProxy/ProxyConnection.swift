@@ -46,6 +46,8 @@ final class AtdeccProxyConnection<Port: NetworkPort>: Sendable {
     case apcClosed(closeCode: UInt16?)
     case layer2(IEEE802Packet)
     case link(Bool)
+    /// The network port first receives, or fails to: what is sent from then on can be answered.
+    case receptionSettled
     case tick
   }
 
@@ -111,18 +113,20 @@ final class AtdeccProxyConnection<Port: NetworkPort>: Sendable {
     let start = ContinuousClock.now
     var currentTime: UInt64 { UInt64(max((ContinuousClock.now - start).components.seconds, 0)) }
     var iterator = events.makeAsyncIterator()
-    // START_TRANSFER reports the link status, so learn it first
-    var linkStatus = false
+    // START_TRANSFER reports the link status, so learn it first; on a link that is up, wait
+    // until the port receives too, or the response to the APC's first command can be lost
+    var linkStatus: Bool?
+    var isReceptionSettled = false
     var pending = [Event]()
-    while let event = await iterator.next() {
-      if case let .apcClosed(code) = event { return close(closeCode: code) }
-      if case let .link(isUp) = event {
-        linkStatus = isUp
-        break
+    while linkStatus == nil || (linkStatus == true && !isReceptionSettled), let event = await iterator.next() {
+      switch event {
+      case let .apcClosed(code): return close(closeCode: code)
+      case let .link(isUp): linkStatus = isUp
+      case .receptionSettled: isReceptionSettled = true
+      default: pending.append(event)
       }
-      pending.append(event)
     }
-    var machine = AtdeccProxyServerStateMachine(linkMacAddress: port.macAddress, linkStatus: linkStatus) {
+    var machine = AtdeccProxyServerStateMachine(linkMacAddress: port.macAddress, linkStatus: linkStatus ?? false) {
       [entityIDs] _, requested in entityIDs.assign(key, requested: requested)
     }
     var closeCode: UInt16? = 1000
@@ -154,6 +158,8 @@ final class AtdeccProxyConnection<Port: NetworkPort>: Sendable {
       return machine.linkStatusChanged(isUp, at: currentTime)
     case .tick:
       return machine.timeAdvanced(to: currentTime)
+    case .receptionSettled:
+      return []
     }
   }
 
@@ -191,15 +197,28 @@ final class AtdeccProxyConnection<Port: NetworkPort>: Sendable {
   }
 
   private func receiveLayer2() async {
+    var isSettled = false
     while !Task.isCancelled {
       do {
-        try await port.receive { [eventSink] packet in eventSink.yield(.layer2(packet)) }
+        try await port.receive {
+          settleReception(&isSettled)
+        } _: { [eventSink] packet in
+          eventSink.yield(.layer2(packet))
+        }
       } catch {
         logger.trace("ATDECC proxy reception ended: \(error)")
       }
+      settleReception(&isSettled)
       // a port whose link is down fails until it comes up again
       try? await Task.sleep(for: .seconds(1))
     }
+  }
+
+  /// Reports `.receptionSettled` the first time only.
+  private func settleReception(_ isSettled: inout Bool) {
+    guard !isSettled else { return }
+    isSettled = true
+    eventSink.yield(.receptionSettled)
   }
 
   private func monitorLink() async {
